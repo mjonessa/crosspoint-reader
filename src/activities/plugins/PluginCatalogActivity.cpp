@@ -869,11 +869,16 @@ bool PluginCatalogActivity::nextRowVisible() const {
   return state == State::BROWSING && !manifest.isXmlList() && hasMore;
 }
 
+bool PluginCatalogActivity::syncRowVisible() const {
+  return state == State::BROWSING && !manifest.isXmlList() && !manifest.isBundle() && !items.empty();
+}
+
 int PluginCatalogActivity::rowCount() const {
   if (state == State::PLUGIN_PICKER) return static_cast<int>(installedPlugins.size()) + (showOpds ? 1 : 0);
   if (state == State::LIST_PICKER) return static_cast<int>(manifest.browseLists.size());
   if (state != State::BROWSING) return 0;
-  return static_cast<int>(items.size()) + (prevRowVisible() ? 1 : 0) + (nextRowVisible() ? 1 : 0);
+  return static_cast<int>(items.size()) + (prevRowVisible() ? 1 : 0) + (nextRowVisible() ? 1 : 0) +
+         (syncRowVisible() ? 1 : 0);
 }
 
 const std::string& PluginCatalogActivity::activeBrowseUrl() const {
@@ -1174,27 +1179,37 @@ void PluginCatalogActivity::downloadItem(const Item& item) {
     return;
   }
 
+  std::string dest;
+  const auto result = downloadSingleFile(item, dest);
+  if (result == HttpDownloader::ABORTED) {
+    finishCancelledDownload();
+    return;
+  }
+  if (result != HttpDownloader::OK) {
+    LOG_ERR("PCAT", "Download failed: %d", static_cast<int>(result));
+    fail(StrId::STR_DOWNLOAD_FAILED);
+    return;
+  }
+
+  emitBookDownloaded(manifestPath, dest, item.title);
+  state = State::DONE;
+  statusMessage = item.title;
+  requestUpdate();
+}
+
+HttpDownloader::DownloadError PluginCatalogActivity::downloadSingleFile(const Item& item, std::string& outDest) {
   // Resolve the file URL: either the template itself, or one API hop away.
   std::string fileUrl = substituted(manifest.dlUrl, &item);
   if (!manifest.dlUrlPath.empty()) {
     const auto headers = substitutedHeaders(manifest.dlHeaders, &item);
     std::string response;
     const int status = apiRequest(fileUrl, manifest.dlMethod, substituted(manifest.dlBody, &item), headers, response);
-    if (status < 200 || status >= 300) {
-      fail(StrId::STR_DOWNLOAD_FAILED);
-      return;
-    }
+    if (status < 200 || status >= 300) return HttpDownloader::HTTP_ERROR;
     JsonDocument doc;
-    if (deserializeJson(doc, response) != DeserializationError::Ok) {
-      fail(StrId::STR_DOWNLOAD_FAILED);
-      return;
-    }
+    if (deserializeJson(doc, response) != DeserializationError::Ok) return HttpDownloader::HTTP_ERROR;
     fileUrl = variantToString(resolvePath(doc.as<JsonVariantConst>(), manifest.dlUrlPath));
   }
-  if (fileUrl.empty()) {
-    fail(StrId::STR_DOWNLOAD_FAILED);
-    return;
-  }
+  if (fileUrl.empty()) return HttpDownloader::HTTP_ERROR;
 
   const char* folder = manifest.destDir.c_str();
   bool haveFolder = folder[0] != '\0';
@@ -1209,8 +1224,7 @@ void PluginCatalogActivity::downloadItem(const Item& item) {
       StringUtils::sanitizeFilenamePreservingExtension(substituted(manifest.filenameTpl, &item));
   if (filename.empty() || filename.find("..") != std::string::npos || filename.find('/') != std::string::npos) {
     LOG_ERR("PCAT", "unsafe filename rejected: %s", filename.c_str());
-    fail(StrId::STR_DOWNLOAD_FAILED);
-    return;
+    return HttpDownloader::FILE_ERROR;
   }
   std::string dest;
   dest.reserve((haveFolder ? manifest.destDir.size() : 0) + 1 + filename.size());
@@ -1226,55 +1240,120 @@ void PluginCatalogActivity::downloadItem(const Item& item) {
   const auto result = HttpDownloader::downloadToFile(
       fileUrl, dest, [this](const size_t downloaded, const size_t total) { onDownloadProgress(downloaded, total); },
       &cancelDownload, dlUser, dlPass, dlHeaders);
+  if (result != HttpDownloader::OK) return result;
 
-  if (result == HttpDownloader::ABORTED) {
-    finishCancelledDownload();
-    return;
-  }
-  if (result != HttpDownloader::OK) {
-    LOG_ERR("PCAT", "Download failed: %d", static_cast<int>(result));
-    fail(StrId::STR_DOWNLOAD_FAILED);
-    return;
-  }
   clearBookCache(dest);
+  writeSidecarIfConfigured(item, dest);
+  outDest = std::move(dest);
+  return HttpDownloader::OK;
+}
 
+void PluginCatalogActivity::writeSidecarIfConfigured(const Item& item, const std::string& dest) {
   // Optional per-book sidecar (e.g. a service book id keyed by the file's
   // path hash) so a later sync stage can associate the file with the service.
-  if (!manifest.sidecarPath.empty() && !manifest.sidecarBody.empty()) {
-    Item sidecarItem = item;
-    const std::string md5 = md5Hex(dest);
-    std::string path = substituted(manifest.sidecarPath, &sidecarItem);
-    substituteAll(path, "{md5}", md5);
-    // {dest} is the sanitized on-SD path of the downloaded file, so a sidecar
-    // can sit next to it ("{dest}.meta.json" - the book metadata convention);
-    // {title} alone cannot express that, since the filename is sanitized.
-    substituteAll(path, "{dest}", dest);
-    // Sidecar paths legitimately contain '/', but the substituted fields must
-    // not climb out of the tree.
-    if (path.empty() || path.find("..") != std::string::npos) {
-      LOG_ERR("PCAT", "unsafe sidecar path rejected: %s", path.c_str());
-    } else {
-      std::string body = substituted(manifest.sidecarBody, &sidecarItem);
-      substituteAll(body, "{md5}", md5);
-      substituteAll(body, "{dest}", dest);
-      HalFile sidecar;
-      if (Storage.openFileForWrite("PCAT", path, sidecar)) {
-        if (sidecar.write(body.data(), body.size()) != body.size()) {
-          LOG_ERR("PCAT", "short sidecar write: %s", path.c_str());
-          if (sidecar.isOpen()) sidecar.close();
-          Storage.remove(path.c_str());
-        } else {
-          sidecar.flush();
-        }
-      } else {
-        LOG_ERR("PCAT", "Sidecar write failed: %s", path.c_str());
+  if (manifest.sidecarPath.empty() || manifest.sidecarBody.empty()) return;
+
+  Item sidecarItem = item;
+  const std::string md5 = md5Hex(dest);
+  std::string path = substituted(manifest.sidecarPath, &sidecarItem);
+  substituteAll(path, "{md5}", md5);
+  // {dest} is the sanitized on-SD path of the downloaded file, so a sidecar
+  // can sit next to it ("{dest}.meta.json" - the book metadata convention);
+  // {title} alone cannot express that, since the filename is sanitized.
+  substituteAll(path, "{dest}", dest);
+  // Sidecar paths legitimately contain '/', but the substituted fields must
+  // not climb out of the tree.
+  if (path.empty() || path.find("..") != std::string::npos) {
+    LOG_ERR("PCAT", "unsafe sidecar path rejected: %s", path.c_str());
+    return;
+  }
+  std::string body = substituted(manifest.sidecarBody, &sidecarItem);
+  substituteAll(body, "{md5}", md5);
+  substituteAll(body, "{dest}", dest);
+  HalFile sidecar;
+  if (!Storage.openFileForWrite("PCAT", path, sidecar)) {
+    LOG_ERR("PCAT", "Sidecar write failed: %s", path.c_str());
+    return;
+  }
+  if (sidecar.write(body.data(), body.size()) != body.size()) {
+    LOG_ERR("PCAT", "short sidecar write: %s", path.c_str());
+    if (sidecar.isOpen()) sidecar.close();
+    Storage.remove(path.c_str());
+  } else {
+    sidecar.flush();
+  }
+}
+
+// Downloads every item on the current page in sequence, reusing
+// downloadSingleFile() per item so each one authenticates the same way a
+// manual single download already does. An item whose destination file
+// already exists is skipped, so re-running Sync only fetches what's new.
+void PluginCatalogActivity::syncAllItems() {
+  if (manifest.isBundle() || items.empty()) return;
+
+  state = State::SYNCING;
+  syncTotal = items.size();
+  syncProcessed = 0;
+  cancelDownload = false;
+  goHomeAfterCancel = false;
+  requestUpdate(true);
+
+  int done = 0;
+  int failed = 0;
+  int skipped = 0;
+  for (size_t i = 0; i < items.size(); i++) {
+    const Item& item = items[i];
+    syncProcessed = i;
+    statusMessage = item.title;
+    requestUpdate(true);
+    pumpDownloadInput();
+    if (cancelDownload) break;
+
+    // Same dest-path computation downloadSingleFile() will do; cheap enough
+    // to repeat here rather than resolving the URL just to check existence.
+    const std::string folder = manifest.destDir;
+    const std::string filename =
+        StringUtils::sanitizeFilenamePreservingExtension(substituted(manifest.filenameTpl, &item));
+    if (!filename.empty()) {
+      std::string existing = folder;
+      if (!existing.empty()) existing += '/';
+      existing += filename;
+      if (Storage.exists(existing.c_str())) {
+        skipped++;
+        continue;
       }
     }
-  }
 
-  emitBookDownloaded(manifestPath, dest, item.title);
+    std::string dest;
+    const auto result = downloadSingleFile(item, dest);
+    if (result == HttpDownloader::ABORTED) {
+      cancelDownload = true;
+      break;
+    }
+    if (result != HttpDownloader::OK) {
+      LOG_ERR("PCAT", "Sync item failed: %s (%d)", item.title.c_str(), static_cast<int>(result));
+      failed++;
+      continue;
+    }
+    emitBookDownloaded(manifestPath, dest, item.title);
+    done++;
+  }
+  syncProcessed = syncTotal;
+
+  char summary[160];
+  if (cancelDownload) {
+    snprintf(summary, sizeof(summary), tr(STR_PLUGIN_SYNC_CANCELLED_FORMAT),
+             static_cast<int>(done + failed + skipped), static_cast<int>(syncTotal), done, failed);
+  } else {
+    snprintf(summary, sizeof(summary), tr(STR_PLUGIN_SYNC_SUMMARY_FORMAT), done, skipped, failed);
+  }
+  statusMessage = summary;
+
+  if (goHomeAfterCancel) {
+    onGoHome();
+    return;
+  }
   state = State::DONE;
-  statusMessage = item.title;
   requestUpdate();
 }
 
@@ -1282,7 +1361,7 @@ void PluginCatalogActivity::downloadItem(const Item& item) {
 // list protocol (Back/Confirm, touch routing, swipe scroll, button
 // navigation) only ever runs for the two list states.
 bool PluginCatalogActivity::handleCustomInput() {
-  if (state == State::WIFI_SELECTION || state == State::DOWNLOADING) return true;
+  if (state == State::WIFI_SELECTION || state == State::DOWNLOADING || state == State::SYNCING) return true;
 
   if (state == State::AUTH) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
@@ -1403,13 +1482,31 @@ void PluginCatalogActivity::activateIndex(const int index) {
     startBrowse();
     return;
   }
-  // The pager rows bracket the items: "Previous page" ahead of them past
-  // page 1, "Next page" after them while more pages exist.
-  const int itemIndex = index - (prevRowVisible() ? 1 : 0);
-  if (itemIndex == -1 || (nextRowVisible() && itemIndex == static_cast<int>(items.size()))) {
+  // Row order: "Previous page" (page > 1), "Sync N Articles", the items,
+  // then "Next page" (more pages exist).
+  int offset = 0;
+  if (prevRowVisible()) {
+    if (index == offset) {
+      app.clearTapFlash();
+      beginLoading();
+      fetchPage(page - 1);
+      return;
+    }
+    offset++;
+  }
+  if (syncRowVisible()) {
+    if (index == offset) {
+      app.clearTapFlash();
+      syncAllItems();
+      return;
+    }
+    offset++;
+  }
+  const int itemIndex = index - offset;
+  if (nextRowVisible() && itemIndex == static_cast<int>(items.size())) {
     app.clearTapFlash();
     beginLoading();
-    fetchPage(itemIndex == -1 ? page - 1 : page + 1);
+    fetchPage(page + 1);
     return;
   }
   app.clearTapFlash();  // the row leaves this screen (folder, download view)
@@ -1469,6 +1566,7 @@ void PluginCatalogActivity::drawFooter() {
       break;
     }
     case State::DOWNLOADING:
+    case State::SYNCING:
       labels = mappedInput.mapLabels(tr(STR_CANCEL), "", "", "");
       break;
     default:  // CHECK_WIFI / LOADING / AUTH / DONE (and child-activity handoffs)
@@ -1502,6 +1600,14 @@ void PluginCatalogActivity::buildScreen(UiScreen& screen) {
     case State::DOWNLOADING:
       catalogDownloadScreen(screen, statusMessage.c_str(), downloadProgress, 0, ACTION_CANCEL,
                             CatalogDownloadProgressStyle::TransferredBytes);
+      return;
+    case State::SYNCING:
+      // Item-count progress bar ("3 of 10"), not per-file bytes: downloadProgress
+      // still updates during each item's own transfer (shared onDownloadProgress
+      // callback), but showing it here would fight with syncProcessed/syncTotal's
+      // scale, so the sync screen only shows how many items are done.
+      catalogDownloadScreen(screen, statusMessage.c_str(), syncProcessed, syncTotal, ACTION_CANCEL,
+                            CatalogDownloadProgressStyle::Automatic);
       return;
     case State::DONE:
       catalogCenteredBlock(screen, {{tr(STR_DOWNLOAD_COMPLETE), true}, {statusMessage.c_str()}});
@@ -1635,6 +1741,18 @@ void PluginCatalogActivity::rebuildRowItems() {
     prev.value = ">";
     prev.actionValue = static_cast<int16_t>(rowItems.size());
     rowItems.push_back(prev);
+  }
+  if (syncRowVisible()) {
+    // syncRowLabel is a member (not a local buffer): ListItem::label is a
+    // non-owning const char*, and it must outlive this row buffer.
+    char buf[48];
+    snprintf(buf, sizeof(buf), tr(STR_PLUGIN_SYNC_ALL_FORMAT), static_cast<int>(items.size()));
+    syncRowLabel = buf;
+    fui::ListItem sync;
+    sync.label = syncRowLabel.c_str();
+    sync.value = ">";
+    sync.actionValue = static_cast<int16_t>(rowItems.size());
+    rowItems.push_back(sync);
   }
   for (const auto& entry : items) {
     fui::ListItem item;
