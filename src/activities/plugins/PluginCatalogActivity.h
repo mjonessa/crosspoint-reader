@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "activities/UiListActivity.h"
+#include "network/HttpDownloader.h"
 #include "util/PluginHttp.h"
 
 class HalFile;
@@ -50,6 +51,7 @@ class PluginCatalogActivity final : public UiListActivity {
     LOADING,
     BROWSING,
     DOWNLOADING,
+    SYNCING,
     DONE,
     ERROR,
     NO_TOKEN,
@@ -202,6 +204,15 @@ class PluginCatalogActivity final : public UiListActivity {
   // Set when the download callback consumes the home gesture; once the
   // transfer abort unwinds, leave the catalog instead of returning to it.
   bool goHomeAfterCancel = false;
+  // Sync (State::SYNCING): downloads every item on the current browse page,
+  // one after another, reusing the single-file download path per item (so
+  // each one is authenticated the same way a manual single download is).
+  // syncProcessed/syncTotal drive the progress bar; the row label holding
+  // the item count is formatted once per rebuild since ListItem::label is a
+  // non-owning pointer that must outlive the row buffer.
+  size_t syncProcessed = 0;
+  size_t syncTotal = 0;
+  std::string syncRowLabel;
   // Device-code sign-in state
   std::string authUserCode, authVerifyUrl, authDeviceCode;
   unsigned long authIntervalMs = 5000;
@@ -246,6 +257,11 @@ class PluginCatalogActivity final : public UiListActivity {
   // of the items past page 1, "Next page" after them while more pages exist.
   bool prevRowVisible() const;
   bool nextRowVisible() const;
+  // Synthetic "Sync N Articles" row: downloads every item on the current
+  // page in sequence. Single-file manifests only (a bundle catalog installs
+  // one thing per tap by design; syncing every catalog entry doesn't make
+  // sense there) and only once a page has loaded.
+  bool syncRowVisible() const;
   // Rows on the current screen: pager rows + items (BROWSING), or the browse
   // lists (LIST_PICKER); zero in every other state, which disables the base
   // list protocol (routing, navigation) there.
@@ -277,6 +293,19 @@ class PluginCatalogActivity final : public UiListActivity {
   void fetchXmlList();
   void activateItem(int itemIndex);  // XML list: navigate into a folder, else download
   void downloadItem(const Item& item);
+  // Single-file download body shared by downloadItem() and syncAllItems():
+  // resolves the file URL (with the optional url_path hop), builds the dest
+  // path, streams the file, clears the book cache and writes the sidecar.
+  // Bundle downloads are handled separately in downloadItem() and never call
+  // this. On success, outDest holds the SD path written.
+  HttpDownloader::DownloadError downloadSingleFile(const Item& item, std::string& outDest);
+  void writeSidecarIfConfigured(const Item& item, const std::string& dest);
+  // Downloads every item on the current page, one at a time, via the same
+  // authenticated single-file path a manual download uses — skipping any
+  // whose destination file already exists, so re-running only fetches what's
+  // new. Reuses cancelDownload/pumpDownloadInput exactly like a single
+  // download, so Back/Home still cancels mid-transfer.
+  void syncAllItems();
   void beginAuth();
   void pollAuth();
   bool refreshCredentialToken();  // password grant: mint a token from config creds
